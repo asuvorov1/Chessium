@@ -9,6 +9,8 @@ import json
 import math
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
@@ -18,6 +20,12 @@ import chess
 
 API_URL = "https://chess-api.com/v1"
 WS_URL = "wss://chess-api.com/v1"
+# Запасные источники, если chess-api.com недоступен.
+LICHESS_URL = "https://lichess.org/api/cloud-eval"
+SFONLINE_URL = "https://stockfish.online/api/s/v2.php"
+USER_AGENT = "Chessium/2.0"
+PRIMARY_COOLDOWN = 120      # сек: столько не трогаем chess-api.com после сбоя...
+PRIMARY_COOLDOWN_MAX = 600  # ...с удвоением при повторных сбоях до этого предела
 
 
 def win_percent(cp: float | None, mate: int | None) -> float:
@@ -104,6 +112,8 @@ class Engine:
         self._cv = threading.Condition()
         self._ws = None
         self._ws_failures = 0
+        self._primary_down_until = 0.0
+        self._primary_cooldown = PRIMARY_COOLDOWN
         self._stop = False
         threading.Thread(target=self._loop, daemon=True, name="engine").start()
 
@@ -195,6 +205,21 @@ class Engine:
 
     def _query(self, board: chess.Board) -> Analysis:
         fen = board.fen()
+        if time.monotonic() >= self._primary_down_until:
+            try:
+                result = self._query_primary(fen, board)
+                self._primary_cooldown = PRIMARY_COOLDOWN
+                return result
+            except ApiRejected:
+                raise
+            except Exception:
+                # chess-api.com не отвечает — какое-то время работаем через запасные API
+                self._primary_down_until = time.monotonic() + self._primary_cooldown
+                self._primary_cooldown = min(self._primary_cooldown * 2, PRIMARY_COOLDOWN_MAX)
+                self._close_ws()
+        return self._query_fallback(fen, board)
+
+    def _query_primary(self, fen: str, board: chess.Board) -> Analysis:
         if self._ws_failures < 3:
             try:
                 result = self._analyze_ws(fen, board)
@@ -205,7 +230,83 @@ class Engine:
             except Exception:
                 self._ws_failures += 1
                 self._close_ws()
-        return self._analyze_post(fen)
+        result = self._analyze_post(fen)
+        self._ws_failures = 0  # сервер жив — в следующий раз снова пробуем WebSocket
+        return result
+
+    def _query_fallback(self, fen: str, board: chess.Board) -> Analysis:
+        errors = []
+        try:
+            result = self._analyze_lichess(fen, board)
+            if result is not None:
+                return result
+        except Exception as e:
+            errors.append(f"lichess: {e}")
+        try:
+            return self._analyze_sfonline(fen, board)
+        except Exception as e:
+            errors.append(f"stockfish.online: {e}")
+        raise ConnectionError("движок недоступен (" + "; ".join(errors) + ")")
+
+    @staticmethod
+    def _get_json(url: str, params: dict, timeout: float = 15):
+        req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params),
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    @staticmethod
+    def _normalize_pv(board: chess.Board, moves: list[str]) -> list[str]:
+        """Проверяет ходы и приводит рокировку к стандартному UCI (e1h1 -> e1g1)."""
+        b = board.copy(stack=False)
+        out = []
+        for uci in moves:
+            try:
+                move = b.parse_uci(uci)
+            except ValueError:
+                break
+            out.append(move.uci())
+            b.push(move)
+        return out
+
+    def _analyze_lichess(self, fen: str, board: chess.Board) -> Analysis | None:
+        """Облачная база lichess: мгновенно и глубоко, но только для известных позиций."""
+        try:
+            data = self._get_json(LICHESS_URL, {"fen": fen, "multiPv": self.num_lines}, timeout=8)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:  # позиции нет в базе
+                return None
+            raise
+        lines = []
+        for pv in data.get("pvs") or []:
+            moves = self._normalize_pv(board, (pv.get("moves") or "").split())
+            if not moves:
+                continue
+            mate = pv.get("mate")
+            cp = pv.get("cp")
+            lines.append(Line(moves[0], cp / 100 if cp is not None else 0.0,
+                              int(mate) if mate is not None else None, moves))
+        if not lines:
+            return None
+        return Analysis(fen, lines[:self.num_lines], int(data.get("depth") or 0))
+
+    def _analyze_sfonline(self, fen: str, board: chess.Board) -> Analysis:
+        depth = max(1, min(self.depth, 15))  # stockfish.online принимает глубину < 16
+        data = self._get_json(SFONLINE_URL, {"fen": fen, "depth": depth}, timeout=20)
+        if not data.get("success"):
+            raise ApiRejected(data.get("data") or "stockfish.online не смог оценить позицию")
+        best = (data.get("bestmove") or "").split()
+        move = best[1] if len(best) > 1 else ""
+        first = self._normalize_pv(board, [move])
+        pv = self._normalize_pv(board, (data.get("continuation") or move).split())
+        if first and pv[:1] != first:  # продолжение не совпало с лучшим ходом
+            pv = first
+        if not pv:
+            raise ApiRejected("stockfish.online не вернул ход")
+        mate = data.get("mate")
+        cp = data.get("evaluation")
+        return Analysis(fen, [Line(pv[0], float(cp) if cp is not None else 0.0,
+                                   int(mate) if mate is not None else None, pv)], depth)
 
     def _close_ws(self) -> None:
         try:
@@ -219,12 +320,12 @@ class Engine:
         import websocket  # websocket-client
 
         if self._ws is None:
-            self._ws = websocket.create_connection(WS_URL, timeout=15)
+            self._ws = websocket.create_connection(WS_URL, timeout=8)
         self._ws.send(json.dumps({"fen": fen, "variants": self.num_lines, "depth": self.depth,
                                   "maxThinkingTime": 100}))
         by_move: dict[str, dict] = {}
         best_msg = None
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             msg = json.loads(self._ws.recv())
             kind = msg.get("type")
@@ -254,8 +355,8 @@ class Engine:
     def _analyze_post(self, fen: str) -> Analysis:
         body = json.dumps({"fen": fen, "depth": self.depth, "maxThinkingTime": 100}).encode()
         req = urllib.request.Request(API_URL, data=body, method="POST",
-                                     headers={"Content-Type": "application/json", "User-Agent": "Chessium/2.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
+                                     headers={"Content-Type": "application/json", "User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if not data.get("move"):
             raise ApiRejected(data.get("text") or "API не вернул ход")

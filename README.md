@@ -1,7 +1,7 @@
 # ♞ Chessium
 
 Анализ шахматной партии в стиле chess.com прямо поверх сайта. Chessium сам находит доску на экране,
-распознаёт позицию, следит за ходами и анализирует их через [chess-api.com](https://chess-api.com) (Stockfish).
+распознаёт позицию, следит за ходами и анализирует их через [chess-api.com](https://chess-api.com) (Stockfish), а если он недоступен — через запасные сервисы.
 
 ## Установка
 Скачайте `Chessium-Setup-x.y.z.exe` со страницы [Releases](https://github.com/asuvorov1/Chessium/releases) и запустите его.
@@ -52,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 | `recognizer.py` | распознавание фигур по силуэтам и самообучение |
 | `pieceset.py` | наборы фигур для шаблонов (встроенный cburnett и загружаемые) |
 | `game.py` | отслеживание ходов, оценка ходов, точность, дебюты |
-| `engine_api.py` | клиент chess-api.com (WebSocket с несколькими линиями, POST как запасной вариант) |
+| `engine_api.py` | клиент движка: chess-api.com (WebSocket с несколькими линиями, POST), при сбое — lichess cloud-eval и stockfish.online |
 | `ui.py` | виджеты интерфейса |
 
 ## Сторонние материалы
@@ -61,7 +61,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1
   (некоммерческое использование). Если программа запущена из исходников, наборы скачиваются при первом запуске.
   Встроенный набор cburnett взят из [python-chess](https://github.com/niklasf/python-chess).
 - База дебютов — [lichess-org/chess-openings](https://github.com/lichess-org/chess-openings) (CC0).
-- Анализ — [chess-api.com](https://chess-api.com) (Stockfish).
+- Анализ — [chess-api.com](https://chess-api.com) (Stockfish); запасные источники —
+  [lichess cloud eval](https://lichess.org/api#tag/Analysis) и [stockfish.online](https://stockfish.online).
 
 ## Fair play
 Используйте Chessium для разбора партий, задач и трансляций. Подсказки движка во время рейтинговых партий

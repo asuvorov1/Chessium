@@ -698,9 +698,9 @@ class MainWindow(QWidget):
         self.api_error = msg
         if rejected:
             # Эту позицию API считать не стал — остальные анализируются дальше
-            self._set_status("chess-api.com не принял эту позицию", "#f7c631")
+            self._set_status("Движок не принял эту позицию", "#f7c631")
             return
-        self._set_status("Нет связи с chess-api.com — повторяю…", "#fa412d")
+        self._set_status("Нет связи с движком — повторяю…", "#fa412d")
         if not self._retry_pending:
             self._retry_pending = True
             QTimer.singleShot(3000, self._retry_analysis)
